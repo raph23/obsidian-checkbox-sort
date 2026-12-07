@@ -454,11 +454,15 @@ export default class ObsidianCheckboxSort extends Plugin {
 			this.debugLog(
 				`Replacing lines ${blockStartLine}-${overallBlockEndLine} with new sorted block.`
 			);
+			const { left, top } = editor.getScrollInfo();
 			editor.transaction({
 				changes: [
 					{ from: deleteFrom, to: deleteTo, text: textToInsert },
 				],
 			});
+			editor.scrollTo(left, top);
+			// The editor can reset its scroll again during the next layout pass.
+			requestAnimationFrame(() => editor.scrollTo(left, top));
 			this.debugLog(
 				`Sorted checkbox block containing original line ${clickedLineNumber}.`
 			);
