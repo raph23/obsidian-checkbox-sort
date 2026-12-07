@@ -1,4 +1,13 @@
-import { Plugin, MarkdownView, PluginSettingTab, Setting, App } from "obsidian";
+import {
+	App,
+	MarkdownPostProcessorContext,
+	MarkdownRenderChild,
+	MarkdownView,
+	Plugin,
+	PluginSettingTab,
+	Setting,
+	TFile,
+} from "obsidian";
 import { EditorView, ViewPlugin, ViewUpdate } from "@codemirror/view";
 import { Extension } from "@codemirror/state";
 
@@ -11,6 +20,16 @@ const DEFAULT_SETTINGS: CheckboxSortSettings = {
 	enableGlobalCheckboxSort: true, // Default to enabled
 	debugMode: false, // Default disabled
 };
+
+const LIST_ITEM = /^\s*[-*+]\s+/;
+const CHECKBOX = /^(\s*[-*+]\s+\[)([ x])\]/;
+const READING_CHECKBOX = "input.task-list-item-checkbox[data-line]";
+
+interface ReadingSort {
+	view: MarkdownView;
+	text: string;
+	lines: Set<number>;
+}
 
 function checkboxChangeHandlerExtension(
 	onToggle: (editorView: EditorView, lineNumber: number) => void
@@ -63,6 +82,7 @@ function checkboxChangeHandlerExtension(
 
 export default class ObsidianCheckboxSort extends Plugin {
 	settings!: CheckboxSortSettings;
+	private readingSorts?: WeakMap<TFile, ReadingSort>;
 
 	debugLog(message: any, ...optionalParams: any[]) {
 		if (this.settings.debugMode) {
@@ -106,6 +126,7 @@ export default class ObsidianCheckboxSort extends Plugin {
 				e
 			);
 		}
+		this.registerReadingViewSorting();
 	}
 
 	async loadSettings() {
@@ -139,349 +160,201 @@ export default class ObsidianCheckboxSort extends Plugin {
 		return found ?? this.app.workspace.getActiveViewOfType(MarkdownView);
 	}
 
-	// --- sortCheckboxesAroundClick ---
-	async sortCheckboxesAroundClick(
-		view: MarkdownView,
-		clickedLineNumber: number
-	) {
-		// Get editor and file from view
-		const editor = view.editor;
-		const file = view.file; // Needed for frontmatter check
+	private registerReadingViewSorting() {
+		// Keep editor sorting available on older versions without atomic file edits.
+		if (typeof this.app.vault.process !== "function") return;
 
-		// --- Determine Effective Setting (Global -> Frontmatter -> List Marker) ---
-		let fileLevelSortingEnabled = this.settings!.enableGlobalCheckboxSort;
-		let settingSource = "Global Default";
+		const pendingSorts = new WeakMap<TFile, ReadingSort>();
+		this.readingSorts = pendingSorts;
+		this.register(() => { this.readingSorts = undefined; });
 
-		// Hierarchy: List Marker > Frontmatter > Global Setting
-		// File may not be available in detached views - crucial for frontmatter check
-		// getFileCache() is null until file is persisted to disk
-		if (file) {
-			// Critical: metadataCache only contains persisted files - new/unsaved files
-			// won't have frontmatter available until first save
-			const fileCache = this.app.metadataCache.getFileCache(file);
-			const frontmatter = fileCache?.frontmatter;
-			if (
-				frontmatter &&
-				frontmatter["checkbox-sort"] !== undefined &&
-				typeof frontmatter["checkbox-sort"] === "boolean"
-			) {
-				fileLevelSortingEnabled = frontmatter["checkbox-sort"];
-				settingSource = "File Frontmatter";
+		this.registerMarkdownPostProcessor((element, context) => {
+			if (!element.querySelector(READING_CHECKBOX)) return;
+
+			const child = new MarkdownRenderChild(element);
+			child.registerDomEvent(element, "click", (event) => {
+				this.queueReadingSort(event, context);
+			}, true);
+			context.addChild(child);
+		});
+
+		this.registerEvent(this.app.metadataCache.on("changed", (file, data) => {
+			const pending = pendingSorts.get(file);
+			if (!pending || pending.text !== data.replace(/\r\n/g, "\n")) return;
+
+			const lines = data.split(/\r?\n/);
+			// Sort child lists first if several clicks were saved together.
+			const clickedLines = [...pending.lines].sort(
+				(a, b) => this.getIndentationLevel(lines[b]) - this.getIndentationLevel(lines[a])
+			);
+			let changed = false;
+			for (const line of clickedLines) {
+				const block = this.getSortedBlock(file, (index) => lines[index], lines.length, line);
+				if (!block) continue;
+
+				for (let i = 0; i < block.lines.length; i++) {
+					lines[block.start + i] = block.lines[i];
+				}
+				changed = true;
 			}
-		}
-		this.debugLog(
-			`Starting effective setting based on Global/Frontmatter: ${fileLevelSortingEnabled} (Source: ${settingSource})`
-		);
 
-		// --- Now, check for List Marker Override ---
-		// Need to find blockStartLine *before* this check
-		const totalLines = editor.lineCount(); // Ensure totalLines is available
-		let effectiveSortingEnabled = fileLevelSortingEnabled; // Start with file level result
+			if (!changed) {
+				pendingSorts.delete(file);
+				return;
+			}
+			const lineEndings = data.match(/\r?\n/g) ?? [];
+			const sorted = lines.map((line, i) => line + (lineEndings[i] ?? "")).join("");
+			void this.app.vault.process(file, (current) => {
+				if (this.readingSorts !== pendingSorts || pendingSorts.get(file) !== pending) return current;
+				pendingSorts.delete(file);
 
-		// Need clickedLineText, currentIndent, listItemRegex before finding blockStartLine
-		const clickedLineText = editor.getLine(clickedLineNumber);
-		const currentIndent = this.getIndentationLevel(clickedLineText);
-		const listItemRegex = /^\s*[-*+]\s+/;
+				// Only reorder the version Obsidian just saved. A newer edit wins.
+				if (current !== data) return current;
+				const { view } = pending;
+				if (view.file === file && view.getViewData().replace(/\r\n/g, "\n") !== pending.text) {
+					return current;
+				}
+				return sorted;
+			}).catch((error) => {
+				if (pendingSorts.get(file) === pending) pendingSorts.delete(file);
+				console.error("Checkbox Sort could not update the note in Reading view:", error);
+			});
+		}));
+	}
 
-		// Find contiguous list items at same indent level - these form a sortable group
-		// Nested lists (higher indent) are considered part of parent item's subtree
-		let blockStartLine = clickedLineNumber;
-		for (let i = clickedLineNumber - 1; i >= 0; i--) {
-			// Scan Up
-			const line = editor.getLine(i);
-			const indent = this.getIndentationLevel(line);
-			if (!listItemRegex.test(line)) break;
-			if (indent === currentIndent) {
-				blockStartLine = i;
-			} else if (indent < currentIndent) {
+	private queueReadingSort(event: MouseEvent, context: MarkdownPostProcessorContext) {
+		const pendingSorts = this.readingSorts;
+		const checkbox = event.target as HTMLElement | null;
+		if (!pendingSorts || event.defaultPrevented || event.button !== 0 ||
+			!checkbox?.matches?.(READING_CHECKBOX)) return;
+
+		const readingContainer = checkbox.closest(".markdown-reading-view");
+		if (!readingContainer) return;
+
+		// Match the clicked pane, including when the note is open in another pane.
+		// Using the note's own preview excludes embedded and generated checkboxes.
+		const view = this.app.workspace.getLeavesOfType("markdown").find(({ view }) =>
+			view instanceof MarkdownView && view.previewMode.containerEl === readingContainer
+		)?.view;
+		if (!(view instanceof MarkdownView) || view.getMode() !== "preview") return;
+		const file = view.file;
+		if (!file || file.path !== context.sourcePath) return;
+
+		const section = context.getSectionInfo(checkbox);
+		const lineAttribute = checkbox.getAttribute("data-line");
+		if (!section || !lineAttribute || !/^\d+$/.test(lineAttribute)) return;
+
+		const line = section.lineStart + Number(lineAttribute);
+		if (line > section.lineEnd) return;
+		const before = view.getViewData().replace(/\r\n/g, "\n");
+		const lines = before.split("\n");
+		const sourceLine = lines[line];
+		const renderedLine = section.text.split(/\r?\n/)[line];
+		const task = sourceLine?.match(CHECKBOX);
+		// A stale rendered section must not target a different task after an edit.
+		if (!task || !renderedLine ||
+			sourceLine.replace(CHECKBOX, "$1 ]") !== renderedLine.replace(CHECKBOX, "$1 ]")) return;
+
+		// Observe the native click. Obsidian still toggles the box and saves the note.
+		const mark = task[1].length;
+		lines[line] = sourceLine.slice(0, mark) + (task[2] === " " ? "x" : " ") + sourceLine.slice(mark + 1);
+		const previous = pendingSorts.get(file);
+		const pending = {
+			view,
+			text: lines.join("\n"),
+			lines: new Set(previous?.text === before ? previous.lines : []),
+		};
+		pending.lines.add(line);
+		pendingSorts.set(file, pending);
+		setTimeout(() => {
+			if (pendingSorts.get(file) === pending && view.file === file &&
+				view.getViewData().replace(/\r\n/g, "\n") !== pending.text) {
+				pendingSorts.delete(file);
+			}
+		}, 0);
+	}
+
+	private sortCheckboxesAroundClick(view: MarkdownView, line: number) {
+		const editor = view.editor;
+		const getLine = (index: number) => editor.getLine(index);
+		const block = this.getSortedBlock(view.file, getLine, editor.lineCount(), line);
+		if (!block) return;
+
+		const { left, top } = editor.getScrollInfo();
+		editor.transaction({
+			changes: [{
+				from: { line: block.start, ch: 0 },
+				to: { line: block.end, ch: getLine(block.end).length },
+				text: block.lines.join("\n"),
+			}],
+		});
+		editor.scrollTo(left, top);
+		// The editor can reset its scroll again during the next layout pass.
+		requestAnimationFrame(() => editor.scrollTo(left, top));
+	}
+
+	private getSortedBlock(
+		file: TFile | null,
+		getLine: (index: number) => string,
+		lineCount: number,
+		clickedLine: number
+	) {
+		if (clickedLine < 0 || clickedLine >= lineCount || !CHECKBOX.test(getLine(clickedLine))) return;
+
+		const frontmatter = file && this.app.metadataCache.getFileCache(file)?.frontmatter;
+		const fileSetting = frontmatter?.["checkbox-sort"];
+		let enabled = typeof fileSetting === "boolean" ? fileSetting : this.settings.enableGlobalCheckboxSort;
+
+		// The nearest list marker overrides both the note and global setting.
+		for (let i = clickedLine - 1; i >= 0; i--) {
+			const line = getLine(i);
+			if (line.includes("%%checkbox-sort: true%%")) {
+				enabled = true;
 				break;
 			}
+			if (line.includes("%%checkbox-sort: false%%")) {
+				enabled = false;
+				break;
+			}
+			if (!LIST_ITEM.test(line)) break;
 		}
-		this.debugLog(
-			`Peer block starts at line: ${blockStartLine}. Scanning for list marker...`
-		);
+		if (!enabled) return;
 
-		// 2. Scan for List Marker Override (Scan upwards from clicked line until marker or top)
-		const enableMarker = "%%checkbox-sort: true%%"; // Hardcoded for now
-		const disableMarker = "%%checkbox-sort: false%%"; // Hardcoded for now
-		let listMarkerFound: boolean | null = null;
-		let foundMarkerLine = -1;
-
-		this.debugLog(
-			`Scanning upwards from line ${
-				clickedLineNumber - 1
-			} for list marker...`
-		);
-		for (
-			let scanLineNum = clickedLineNumber - 1;
-			scanLineNum >= 0;
-			scanLineNum--
-		) {
-			const lineContent = editor.getLine(scanLineNum).trim();
-
-			// Check for specific markers
-			if (lineContent.includes(enableMarker)) {
-				listMarkerFound = true;
-				settingSource = "List Marker (Enable)";
-				foundMarkerLine = scanLineNum;
-				this.debugLog(`Found enable marker at line ${scanLineNum}`);
-				break; // Closest marker wins
-			}
-			if (lineContent.includes(disableMarker)) {
-				listMarkerFound = false;
-				settingSource = "List Marker (Disable)";
-				foundMarkerLine = scanLineNum;
-				this.debugLog(`Found disable marker at line ${scanLineNum}`);
-				break; // Closest marker wins
-			}
-
-			// Stop scanning if we hit non-list content - markers only apply to subsequent list items
-			// in the same list structure. A paragraph/heading breaks the list context.
-			if (!listItemRegex.test(lineContent)) {
-				this.debugLog(
-					`Scan hit non-list item line at ${scanLineNum}, stopping marker search.`
-				);
-				break; // Stop scanning upwards
-			}
+		const indent = this.getIndentationLevel(getLine(clickedLine));
+		let start = clickedLine;
+		for (let i = clickedLine - 1; i >= 0; i--) {
+			const line = getLine(i);
+			const lineIndent = this.getIndentationLevel(line);
+			if (!LIST_ITEM.test(line) || lineIndent < indent) break;
+			if (lineIndent === indent) start = i;
 		}
 
-		// 3. Apply List Marker Override if found
-		if (listMarkerFound !== null) {
-			effectiveSortingEnabled = listMarkerFound;
-			this.debugLog(
-				`List marker found at line ${foundMarkerLine}. Effective sorting overridden to: ${effectiveSortingEnabled} (Source: ${settingSource})`
-			);
-		} else {
-			this.debugLog(
-				`No list marker found above line ${clickedLineNumber}. Effective sorting remains: ${effectiveSortingEnabled} (Source: ${settingSource})`
-			);
+		let end = clickedLine;
+		while (end + 1 < lineCount) {
+			const next = getLine(end + 1);
+			if (!LIST_ITEM.test(next) || this.getIndentationLevel(next) < indent) break;
+			end++;
 		}
 
-		// --- Final Effective Setting Check ---
-		if (!effectiveSortingEnabled) {
-			this.debugLog(
-				`Checkbox sorting disabled by ${settingSource} setting. Aborting sort logic.`
-			);
-			// Perform basic tick/untick in place? Let's skip for now.
-			return;
+		// Append each peer's descendants to the same group as their parent.
+		const unchecked: string[] = [];
+		const checked: string[] = [];
+		let group = unchecked;
+		for (let i = start; i <= end; i++) {
+			const line = getLine(i);
+			if (this.getIndentationLevel(line) === indent) {
+				group = CHECKBOX.exec(line)?.[2] === "x" ? checked : unchecked;
+			}
+			group.push(line);
 		}
-		// --- End Effective Setting Check ---
-
-		this.debugLog(
-			`sortCheckboxesAroundClick: Proceeding with sort for line: ${clickedLineNumber}`
-		);
-		try {
-			const clickedLineText = editor.getLine(clickedLineNumber);
-			const currentIndent = this.getIndentationLevel(clickedLineText);
-			const listItemRegex = /^\s*[-*+]\s+/;
-
-			// --- We already have totalLines, clickedLineText, currentIndent, listItemRegex ---
-			// --- Need remaining variables for the logic block ---
-			const tickedCheckboxRegex = /^\s*[-*+]\s+\[x\]/;
-
-			if (!listItemRegex.test(clickedLineText)) {
-				console.warn(
-					`Line ${clickedLineNumber} is not a list item. Aborting action.`
-				);
-				return;
-			}
-
-			// The toggle is already reflected in the document before the sort
-			// runs (change-based detection), so clickedLineText already shows
-			// the real post-toggle state.
-			const isCurrentlyTicked = tickedCheckboxRegex.test(clickedLineText);
-
-			this.debugLog(
-				`Click detected on line ${clickedLineNumber}. State: ${
-					isCurrentlyTicked ? "Ticked" : "Unticked"
-				}. Indent: ${currentIndent}`
-			);
-
-			// --- Step 1: Find Peer Block Boundaries (Peers at same indent) ---
-			let blockStartLine = clickedLineNumber;
-			for (let i = clickedLineNumber - 1; i >= 0; i--) {
-				// Scan Up
-				const line = editor.getLine(i);
-				const indent = this.getIndentationLevel(line);
-				if (!listItemRegex.test(line)) break;
-				if (indent === currentIndent) {
-					blockStartLine = i;
-				} else if (indent < currentIndent) {
-					break;
-				}
-			}
-
-			let blockEndLine = clickedLineNumber; // This will store the line number of the last PEER
-			for (let i = clickedLineNumber + 1; i < totalLines; i++) {
-				// Scan Down
-				const line = editor.getLine(i);
-				const indent = this.getIndentationLevel(line);
-				if (!listItemRegex.test(line)) break;
-				if (indent === currentIndent) {
-					blockEndLine = i;
-				} else if (indent < currentIndent) {
-					break;
-				}
-			}
-			this.debugLog(
-				`Peer block boundaries (inclusive): ${blockStartLine} to ${blockEndLine}`
-			);
-
-			// Step 2: Iterate through PEERS, collect item trees, sort into lists
-			const untickedItemsData: { text: string; originalLine: number }[] =
-				[];
-			const tickedItemsData: { text: string; originalLine: number }[] =
-				[];
-
-			let i = blockStartLine;
-			while (i <= blockEndLine) {
-				const currentPeerLineText = editor.getLine(i);
-				const currentPeerIndent =
-					this.getIndentationLevel(currentPeerLineText);
-
-				if (
-					!listItemRegex.test(currentPeerLineText) ||
-					currentPeerIndent !== currentIndent
-				) {
-					i++;
-					continue;
-				}
-
-				// Find the end of the tree for this peer item 'i'
-				let peerTreeEndLine = i;
-				for (let j = i + 1; j < totalLines; j++) {
-					const descLineText = editor.getLine(j);
-					const descIndent = this.getIndentationLevel(descLineText);
-					// Tree ends if not list item or indent is not greater than the PEER's indent
-					if (
-						!listItemRegex.test(descLineText) ||
-						descIndent <= currentPeerIndent
-					) {
-						break;
-					}
-					peerTreeEndLine = j;
-				}
-				this.debugLog(
-					`Peer at ${i}: Tree detected from line ${i} to ${peerTreeEndLine}`
-				);
-
-				// Process each peer's entire subtree (nested items) as a single unit
-				// to preserve hierarchical relationships during sorting
-				let peerTreeText = "";
-				for (let k = i; k <= peerTreeEndLine; k++) {
-					// Add newline unless it's the absolute last line of the file
-					peerTreeText +=
-						editor.getLine(k) + (k === totalLines - 1 ? "" : "\n");
-				}
-
-				// The toggle is already reflected in the document, so every peer -
-				// including the toggled one - is classified from its actual current
-				// text; no special-casing needed.
-				const isPeerTickedForSorting =
-					tickedCheckboxRegex.test(currentPeerLineText);
-
-				// Add data block to the appropriate list
-				const itemData = { text: peerTreeText, originalLine: i };
-				if (isPeerTickedForSorting) {
-					tickedItemsData.push(itemData);
-				} else {
-					// If this is the last item, it doesn't have a newline, and the first moved checkbox also doesn't have a newline - add a newline to this line.
-					if (
-						i == blockEndLine &&
-						!itemData.text.endsWith("\n") &&
-						tickedItemsData.length > 0 &&
-						!tickedItemsData[0].text.startsWith("\n")
-					) {
-						itemData.text += "\n";
-					}
-					untickedItemsData.push(itemData);
-				}
-
-				// Advance loop counter past the processed tree
-				i = peerTreeEndLine + 1;
-			} // End of peer processing loop
-
-			// --- Step 3: Prepare final text and replacement range ---
-			const finalBlockText =
-				untickedItemsData.map((d) => d.text).join("") +
-				tickedItemsData.map((d) => d.text).join("");
-
-			// Determine the range of the entire original block structure to delete
-			// Find the actual end of the whole structure, including children of the last peer
-			let overallBlockEndLine = blockEndLine; // Start with last peer line
-			for (let i = blockEndLine + 1; i < totalLines; ++i) {
-				const line = editor.getLine(i);
-				const indent = this.getIndentationLevel(line);
-				// Stop if not list item or indent goes back to less than the base indent
-				if (!listItemRegex.test(line) || indent < currentIndent) break;
-				overallBlockEndLine = i;
-			}
-			this.debugLog(
-				`Entire structure to replace spans ${blockStartLine} to ${overallBlockEndLine}`
-			);
-
-			const deleteFrom = { line: blockStartLine, ch: 0 };
-			const deleteTo =
-				overallBlockEndLine === totalLines - 1
-					? {
-							line: overallBlockEndLine,
-							ch: editor.getLine(overallBlockEndLine).length,
-					  }
-					: { line: overallBlockEndLine + 1, ch: 0 };
-
-			// Maintain proper newline structure - don't add trailing newline if replacing up to EOF,
-			// but ensure separation when inserting before existing content
-			let textToInsert = finalBlockText;
-			if (
-				!textToInsert.endsWith("\n") &&
-				overallBlockEndLine < totalLines - 1
-			) {
-				textToInsert += "\n";
-			}
-			if (
-				textToInsert.endsWith("\n") &&
-				overallBlockEndLine === totalLines - 1
-			) {
-				textToInsert = textToInsert.slice(0, -1);
-			}
-
-			// --- Step 4: Perform Transaction if needed ---
-			const originalBlockText = editor.getRange(deleteFrom, deleteTo);
-			if (textToInsert.trim() === originalBlockText.trim()) {
-				this.debugLog("No changes needed.");
-				return;
-			}
-			this.debugLog(
-				`Replacing lines ${blockStartLine}-${overallBlockEndLine} with new sorted block.`
-			);
-			const { left, top } = editor.getScrollInfo();
-			editor.transaction({
-				changes: [
-					{ from: deleteFrom, to: deleteTo, text: textToInsert },
-				],
-			});
-			editor.scrollTo(left, top);
-			// The editor can reset its scroll again during the next layout pass.
-			requestAnimationFrame(() => editor.scrollTo(left, top));
-			this.debugLog(
-				`Sorted checkbox block containing original line ${clickedLineNumber}.`
-			);
-		} catch (e) {
-			console.error(
-				`sortCheckboxesAroundClick: Error processing line ${clickedLineNumber}:`,
-				e
-			);
-		}
+		const lines = unchecked.concat(checked);
+		if (lines.every((line, i) => line === getLine(start + i))) return;
+		this.debugLog("Reordering checklist from line", start, "to", end);
+		return { start, end, lines };
 	}
 
-	// --- getIndentationLevel --- (remains the same)
-	getIndentationLevel(line: string): number {
-		const match = line.match(/^\s*/);
-		return match ? match[0].length : 0;
-	}
-
-	onunload() {
-		// No specific setting cleanup needed here
+	private getIndentationLevel(line: string): number {
+		return line.match(/^\s*/)?.[0].length ?? 0;
 	}
 }
 
